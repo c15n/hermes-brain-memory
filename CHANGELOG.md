@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.0 — 2026-12-01
+
+- `hermes memory setup brain` pairs this Hermes with an assistant in the Brain through a
+  one-time code (ADR-0070): it asks for the Brain's address, the code from the
+  assistant's page and, for the web chat, the address at which the Brain reaches
+  Hermes' API. Nobody copies a token or a key.
+- The setup checks the Brain's address by the same rule as the briefing's request
+  (`https://`, or `http://` on this machine) and stops before anything is written.
+- It writes nothing until the Brain has answered with a token. A refused code, a "no"
+  to replacing another `mcp_servers.brain`, or end of input leaves everything as it was.
+- It saves through Hermes' own writers: `BRAIN_API_URL` and `BRAIN_API_TOKEN` in `.env`,
+  `memory.provider: brain` and `mcp_servers.brain` (the token as `${BRAIN_API_TOKEN}`)
+  in `config.yaml`. A copy of `config.yaml` is kept beside it first.
+- With an API address it reuses an existing `API_SERVER_KEY` and never overwrites it.
+  Only when there is none does it create one. It widens a loopback `API_SERVER_HOST`
+  to `0.0.0.0`.
+- At runtime nothing changed: one GET of the briefing per session, nothing of a
+  conversation sent.
+
 ## 0.2.0 — 2026-11-19
 
 - Renders the agent's own page when the briefing carries `agent_block` (ADR-0065 §9,

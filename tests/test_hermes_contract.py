@@ -15,7 +15,14 @@ import re
 import unittest
 from typing import Dict, List, Tuple
 
-from tests.support import HERMES_BASE, HERMES_BASE_SHA256, HERMES_VERSION, PLUGIN
+from tests.support import (
+    HERMES_BASE,
+    HERMES_BASE_SHA256,
+    HERMES_SETUP,
+    HERMES_SETUP_SHA256,
+    HERMES_VERSION,
+    PLUGIN,
+)
 
 Signature = Tuple[Tuple[str, ...], Tuple[str, ...], Tuple[str, ...], bool, bool]
 
@@ -52,6 +59,19 @@ def is_abstract(fn: ast.FunctionDef) -> bool:
 
 
 BASE = methods(HERMES_BASE, "MemoryProvider")
+
+# Hooks Hermes' setup calls when a provider has them, not part of the base class:
+# `hermes memory setup` hands the whole setup to `post_setup` (ADR-0070 §7).
+SETUP_HOOKS = {"post_setup"}
+
+SETUP_TREE = ast.parse(HERMES_SETUP.read_text("utf-8"))
+
+
+def setup_function(name: str) -> ast.FunctionDef:
+    for node in SETUP_TREE.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return node
+    raise AssertionError(f"no function {name} in {HERMES_SETUP}")
 PLUGIN_METHODS = methods(PLUGIN / "__init__.py", "BrainMemoryProvider")
 
 
@@ -76,6 +96,8 @@ class HermesContract(unittest.TestCase):
         ):
             self.assertIn(needed, hooks)
         for hook in hooks:
+            if hook in SETUP_HOOKS:
+                continue  # Hermes finds these with hasattr; see the setup cases below.
             with self.subTest(hook):
                 self.assertIn(hook, BASE, f"Hermes has no hook {hook}")
                 self.assertEqual(signature(PLUGIN_METHODS[hook]), signature(BASE[hook]))
@@ -116,6 +138,103 @@ class HermesContract(unittest.TestCase):
             with self.subTest(hook):
                 self.assertIn(hook, BASE)
                 self.assertNotIn(hook, PLUGIN_METHODS)
+
+
+class HermesSetupContract(unittest.TestCase):
+    """`hermes memory setup brain` against Hermes' `hermes_cli/memory_setup.py` at the
+    tested tag (ADR-0070 §7): the hook is called as the plugin defines it, and the two
+    savers it uses exist with the parameters it passes."""
+
+    def test_the_setup_file_is_the_tested_tag_unchanged(self) -> None:
+        digest = hashlib.sha256(HERMES_SETUP.read_bytes()).hexdigest()
+        self.assertEqual(digest, HERMES_SETUP_SHA256)
+
+    def test_post_setup_is_found_by_hasattr_and_not_in_the_base_class(self) -> None:
+        self.assertNotIn("post_setup", BASE)
+        hook = setup_function("_post_setup_hook")
+        checks = [
+            node
+            for node in ast.walk(hook)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "hasattr"
+            and len(node.args) == 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "post_setup"
+        ]
+        self.assertEqual(len(checks), 1)
+
+    def test_hermes_calls_post_setup_with_the_home_and_the_whole_config(self) -> None:
+        hook = setup_function("_post_setup_hook")
+        calls = [
+            node
+            for node in ast.walk(hook)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "post_setup"
+        ]
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        self.assertEqual(len(call.args), 2)
+        self.assertEqual(call.keywords, [])
+        self.assertEqual(ast.unparse(call.args[0]), "str(get_hermes_home())")
+        self.assertEqual(ast.unparse(call.args[1]), "config")
+        # The plugin's hook takes exactly those two, positionally.
+        self.assertEqual(
+            signature(PLUGIN_METHODS["post_setup"]),
+            ((), ("self", "hermes_home", "config"), (), False, False),
+        )
+
+    def test_both_setup_commands_stop_after_post_setup(self) -> None:
+        # The plugin's hook owns the setup: Hermes returns when it took over, so
+        # nothing of the schema path saves after it.
+        for name in ("cmd_setup", "cmd_setup_provider"):
+            with self.subTest(name):
+                body = ast.unparse(setup_function(name))
+                self.assertIn("if _post_setup_hook(provider, config):\n        return", body)
+
+    def test_the_env_writer_takes_a_home_from_post_setup(self) -> None:
+        fn = setup_function("_write_env_vars")
+        self.assertEqual([a.arg for a in fn.args.args], ["env_writes", "hermes_home"])
+        self.assertEqual(len(fn.args.defaults), 1)  # hermes_home is optional
+        self.assertIn("post_setup", ast.get_docstring(fn) or "")
+
+    def test_hermes_config_has_both_savers(self) -> None:
+        # memory_setup.py imports them from hermes_cli.config: they exist under these
+        # names at the tested tag, and save_config takes the config as one argument.
+        names = {
+            alias.name
+            for node in ast.walk(SETUP_TREE)
+            if isinstance(node, ast.ImportFrom) and node.module == "hermes_cli.config"
+            for alias in node.names
+        }
+        self.assertIn("save_config", names)
+        self.assertIn("save_env_value", names)
+        one_argument = [
+            node
+            for node in ast.walk(SETUP_TREE)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "save_config"
+            and len(node.args) == 1
+        ]
+        self.assertGreater(len(one_argument), 0)
+
+    def test_the_plugin_saves_through_exactly_those_two(self) -> None:
+        hook = PLUGIN_METHODS["post_setup"]
+        imported = {
+            (node.module, alias.name)
+            for node in ast.walk(hook)
+            if isinstance(node, ast.ImportFrom)
+            for alias in node.names
+        }
+        self.assertEqual(
+            imported,
+            {
+                ("hermes_cli.config", "save_config"),
+                ("hermes_cli.memory_setup", "_write_env_vars"),
+            },
+        )
 
 
 if __name__ == "__main__":

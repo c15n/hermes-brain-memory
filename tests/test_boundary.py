@@ -14,8 +14,10 @@ from typing import Dict, List, Set, Tuple
 
 from tests.support import PLUGIN, ROOT
 
-# The one import that is not the standard library: the class Hermes asks for.
-HERMES_IMPORTS = {"agent.memory_provider"}
+# The imports that are not the standard library: the class Hermes asks for, and
+# Hermes' two savers, which `post_setup` alone imports (ADR-0070 §7).
+HERMES_IMPORTS = {"agent.memory_provider", "hermes_cli.config", "hermes_cli.memory_setup"}
+SETUP_ONLY_IMPORTS = {"hermes_cli.config", "hermes_cli.memory_setup"}
 
 # What the installed folder holds. Hermes' installer scans and copies all of it.
 PLUGIN_FILES = {"__init__.py", "plugin.yaml"}
@@ -134,6 +136,22 @@ class Boundary(unittest.TestCase):
                     name in HERMES_IMPORTS or name.split(".")[0] in allowed,
                     f"{name} is neither the standard library nor Hermes' base class",
                 )
+
+    def test_hermes_savers_are_imported_inside_post_setup_only(self) -> None:
+        tree = ast.parse((PLUGIN / "__init__.py").read_text("utf-8"))
+        at_module = {
+            node.module
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom)
+        } | {alias.name for node in tree.body if isinstance(node, ast.Import) for alias in node.names}
+        self.assertFalse(at_module & SETUP_ONLY_IMPORTS)
+        inside: Dict[str, Set[str]] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for inner in ast.walk(node):
+                    if isinstance(inner, ast.ImportFrom) and inner.module in SETUP_ONLY_IMPORTS:
+                        inside.setdefault(inner.module, set()).add(node.name)
+        self.assertEqual(inside, {name: {"post_setup"} for name in SETUP_ONLY_IMPORTS})
 
     def test_the_plugin_folder_holds_only_its_two_files(self) -> None:
         present = {

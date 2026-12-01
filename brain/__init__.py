@@ -6,11 +6,15 @@ block. Every word of that block is rendered by the Brain; the plugin only puts
 the Brain's blocks in order, and the only text it writes itself is the time
 line ``prefetch()`` returns.
 
-The plugin sends nothing of a conversation to the Brain. Its one request is
-the GET above, with no query string and no body.
+The plugin sends nothing of a conversation to the Brain. At runtime its one
+request is the GET above, with no query string and no body. The only other
+request is made by ``hermes memory setup brain`` (``post_setup``): one POST of a
+one-time pairing code the user types, which answers with the token (ADR-0070).
 
 Standard library only: this module runs inside Hermes' own environment and
-must not bring a dependency into it.
+must not bring a dependency into it. ``post_setup`` alone imports Hermes' two
+savers (``hermes_cli.config.save_config``, ``hermes_cli.memory_setup._write_env_vars``),
+inside the function, because saving is Hermes' job and its writers validate.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -29,7 +34,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from agent.memory_provider import MemoryProvider
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 logger = logging.getLogger(__name__)
 
@@ -191,21 +196,31 @@ def _recall(key: str) -> Optional[Dict[str, Any]]:
     return briefing
 
 
-def _settings() -> Optional[Tuple[str, str]]:
-    """The base URL (without /v1) and the token, from the profile's environment."""
-    url = os.environ.get("BRAIN_API_URL", "").strip().rstrip("/")
-    token = os.environ.get("BRAIN_API_TOKEN", "").strip()
-    if not url or not token:
+def usable_brain_url(raw: str) -> Optional[str]:
+    """The Brain's base URL (without /v1) when the plugin may send a token to it:
+    https with a host, or plain http only for a Brain on this machine. The one
+    rule for the runtime's request and for the setup's (ADR-0070 §7)."""
+    url = raw.strip().rstrip("/")
+    if not url:
         return None
     try:
         parts = urllib.parse.urlsplit(url)
     except ValueError:
         return None
     if parts.scheme == "https" and parts.hostname:
-        return url, token
+        return url
     if parts.scheme == "http" and (parts.hostname or "").lower() in LOOPBACK_HOSTS:
-        return url, token
+        return url
     return None
+
+
+def _settings() -> Optional[Tuple[str, str]]:
+    """The base URL (without /v1) and the token, from the profile's environment."""
+    url = usable_brain_url(os.environ.get("BRAIN_API_URL", ""))
+    token = os.environ.get("BRAIN_API_TOKEN", "").strip()
+    if url is None or not token:
+        return None
+    return url, token
 
 
 def fetch_briefing() -> Tuple[Optional[Dict[str, Any]], bool]:
@@ -408,6 +423,232 @@ class BrainMemoryProvider(MemoryProvider):
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
         return []
+
+    def post_setup(self, hermes_home: str, config: Dict[str, Any]) -> None:
+        """`hermes memory setup brain` (ADR-0070 §7): Hermes hands the whole setup
+        to this hook. It saves through Hermes' own two writers only, imported
+        here and never at module level, so the runtime part needs neither. Never
+        raises into Hermes (CLAUDE.md §9)."""
+        try:
+            from hermes_cli.config import save_config
+            from hermes_cli.memory_setup import _write_env_vars
+
+            pair(hermes_home, config, write_env=_write_env_vars, save_config=save_config)
+        except _Cancelled:
+            print("\n  Cancelled. Nothing was written.")
+        except Exception as error:
+            # The class name only: a message may carry an address or a value.
+            print(f"\n  Setup stopped ({type(error).__name__}).")
+
+
+# ---------------------------------------------------------------------------
+# Pairing: `hermes memory setup brain` (ADR-0070 §7)
+#
+# The only other request this plugin makes, and only here: one POST of a one-time
+# code the user types, during setup, never at runtime. It sends no conversation;
+# the runtime part above still sends only the GET of the briefing.
+# ---------------------------------------------------------------------------
+
+PAIRING_PATH = "/v1/agent-pairing"
+
+# Generous for one POST over a slow link; setup waits for a person anyway.
+PAIRING_TIMEOUT_SECONDS = 10.0
+
+# The Brain's token as the answer must carry it: scheme, 8, `_`, 43 (ADR-0018).
+# Built from parts, so this file holds no token-shaped literal.
+_TOKEN_SHAPE = re.compile("^" + "wsp" + r"_[A-Za-z0-9_-]{8}_[A-Za-z0-9_-]{43}$")
+
+# The header the MCP entry carries: the token by reference, never by value.
+MCP_AUTHORIZATION = "Bearer ${BRAIN_API_TOKEN}"
+
+# Addresses Hermes' API server listens on for this machine only; pairing with an
+# API address widens such a bind so the Brain can reach it.
+_LOOPBACK_BINDS = frozenset({"", "127.0.0.1", "localhost", "::1"})
+
+
+class _Cancelled(Exception):
+    """The user ended the setup (EOF, Ctrl-C or a "no"): nothing is written."""
+
+
+def _ask(prompt: str) -> str:
+    try:
+        return input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        raise _Cancelled() from None
+
+
+def _redeem(
+    base: str, body: Dict[str, str], opener: Any
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """One POST of the code. The answer, or None and a sentence that names the
+    status code only — never the code, the token or the key."""
+    request = urllib.request.Request(
+        base + PAIRING_PATH,
+        data=json.dumps(body).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": f"hermes-brain-memory/{__version__}",
+        },
+    )
+    try:
+        with opener.open(request, timeout=PAIRING_TIMEOUT_SECONDS) as response:
+            status = response.status
+            raw = response.read(MAX_BODY_BYTES + 1)
+    except urllib.error.HTTPError as error:
+        status = error.code
+        try:
+            answer = json.loads(error.read(MAX_BODY_BYTES).decode("utf-8"))
+        except Exception:
+            answer = None
+        error.close()
+        reason = answer.get("error") if isinstance(answer, dict) else None
+        if reason == "pairing_code_invalid":
+            return None, "the Brain did not accept the code: it is wrong, expired or already used"
+        if reason == "invalid_connection":
+            return None, "the Brain refused the Hermes API address (it must start with https, or plain http on a private network address)"
+        if status == 429:
+            return None, "the Brain asks to wait before the next attempt (HTTP 429)"
+        return None, f"the Brain answered HTTP {status}"
+    except Exception as error:
+        return None, f"the Brain could not be reached ({type(error).__name__})"
+    if status != 200 or len(raw) > MAX_BODY_BYTES:
+        return None, f"the Brain answered HTTP {status}"
+    try:
+        answer = json.loads(raw.decode("utf-8"))
+    except Exception:
+        answer = None
+    if not isinstance(answer, dict) or not isinstance(answer.get("token"), str):
+        return None, "the Brain's answer was not a pairing"
+    if not _TOKEN_SHAPE.match(answer["token"]):
+        return None, "the Brain's answer was not a pairing"
+    return answer, ""
+
+
+def _ours(entry: Any, base: str) -> bool:
+    """Whether an existing `mcp_servers.brain` entry is the one this setup writes."""
+    if not isinstance(entry, dict):
+        return False
+    headers = entry.get("headers")
+    return (
+        entry.get("url") == base + "/mcp"
+        and isinstance(headers, dict)
+        and headers.get("Authorization") == MCP_AUTHORIZATION
+    )
+
+
+def _backup(hermes_home: str, now: datetime) -> Optional[str]:
+    """A copy of config.yaml beside it, with the original's mode; None when
+    there is no config.yaml yet."""
+    import shutil
+
+    source = os.path.join(hermes_home, "config.yaml")
+    if not os.path.isfile(source):
+        return None
+    target = f"{source}.brain-{now.strftime('%Y%m%dT%H%M%SZ')}.bak"
+    shutil.copyfile(source, target)
+    os.chmod(target, os.stat(source).st_mode & 0o777)
+    return target
+
+
+def pair(
+    hermes_home: str,
+    config: Dict[str, Any],
+    *,
+    write_env: Any,
+    save_config: Any,
+    ask: Any = _ask,
+    environ: Any = None,
+    opener: Any = None,
+    now: Any = None,
+    say: Any = None,
+) -> bool:
+    """The whole setup; True when it paired. Hermes' two savers are passed in by
+    ``post_setup`` (``_write_env_vars`` and ``save_config``), so this runs without
+    Hermes in the tests. Nothing is written until the Brain has answered with a
+    token; a refusal, a "no" or EOF ends it with nothing written."""
+    env = os.environ if environ is None else environ
+    http = _opener if opener is None else opener
+    clock = _utcnow if now is None else now
+    if say is None:
+        say = print
+
+    say("")
+    say("  Pair this Hermes with an assistant in your Brain.")
+    say("  On the assistant's page in the Brain, choose \"Connect Hermes\" for a code.")
+    say("")
+    base = usable_brain_url(ask("  Brain address (https:// and the host): "))
+    if base is None:
+        say("  That address cannot be used: it must start with https:// (or http:// on")
+        say("  this machine). Nothing was written.")
+        return False
+
+    servers = config.get("mcp_servers")
+    existing = servers.get("brain") if isinstance(servers, dict) else None
+    if existing is not None and not _ours(existing, base):
+        answer = ask("  An MCP server named \"brain\" is configured already. Replace it? [y/N] ")
+        if answer.strip().lower() not in {"y", "yes"}:
+            say("  Left it as it is. Nothing was written, and the code is still unused.")
+            return False
+
+    code = ask("  Pairing code: ").strip()
+    if not code:
+        say("  No code. Nothing was written.")
+        return False
+    api_url = ask(
+        "  Address at which the Brain reaches this Hermes' API, for the web chat\n"
+        "  (https:// and the host, or http:// on a private network; blank: no web chat): "
+    ).strip()
+
+    body = {"code": code}
+    env_writes: Dict[str, str] = {}
+    if api_url:
+        key = str(env.get("API_SERVER_KEY", "")).strip()
+        if not key:
+            import secrets
+
+            key = secrets.token_hex(32)
+            env_writes["API_SERVER_KEY"] = key
+        body["hermes_api_url"] = api_url
+        body["hermes_api_key"] = key
+        if str(env.get("API_SERVER_HOST", "")).strip().lower() in _LOOPBACK_BINDS:
+            env_writes["API_SERVER_HOST"] = "0.0.0.0"
+
+    answer, problem = _redeem(base, body, http)
+    if answer is None:
+        say(f"  Pairing failed: {problem}. Nothing was written.")
+        return False
+
+    env_writes = {"BRAIN_API_URL": base, "BRAIN_API_TOKEN": answer["token"], **env_writes}
+    backup = _backup(hermes_home, clock())
+    write_env(env_writes, hermes_home)
+    memory = config.get("memory")
+    if not isinstance(memory, dict):
+        memory = {}
+        config["memory"] = memory
+    memory["provider"] = "brain"
+    if not isinstance(servers, dict):
+        servers = {}
+        config["mcp_servers"] = servers
+    servers["brain"] = {"url": base + "/mcp", "headers": {"Authorization": MCP_AUTHORIZATION}}
+    save_config(config)
+
+    agent = answer.get("agent") if isinstance(answer.get("agent"), str) else "the assistant"
+    say("")
+    say(f"  Paired with {agent}.")
+    say(f"  Saved: {', '.join(sorted(env_writes))} in .env; memory.provider and")
+    say("  mcp_servers.brain in config.yaml.")
+    if backup is not None:
+        say(f"  The previous config.yaml is kept as {backup}.")
+    if api_url:
+        say("  Web chat: " + ("connected." if answer.get("web_chat") is True else "not connected."))
+        if "API_SERVER_HOST" in env_writes:
+            say("  Hermes' API server will listen beyond this machine; Hermes warns about")
+            say("  that at start. Keep its port reachable for the Brain only.")
+    say("  Restart Hermes to use it.")
+    say("")
+    return True
 
 
 def register(ctx: Any) -> None:

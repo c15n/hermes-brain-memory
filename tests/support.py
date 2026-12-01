@@ -27,6 +27,10 @@ HERMES_TAG = "v0.22.5"
 HERMES_VERSION = "0.22.5"
 HERMES_COMMIT = "bf0203a794a07aac3ff764972ab9087baa4e4f4e"
 HERMES_BASE_SHA256 = "ac81dcf489c698891f0edebfe26845a75c50d2bde77ec3be8d7938a85c79f1fc"
+# Hermes' `hermes_cli/memory_setup.py` at the same tag, byte for byte: where Hermes
+# calls `post_setup` and defines the `.env` writer the plugin's setup uses (ADR-0070).
+HERMES_SETUP = ROOT / "tests" / "hermes" / "memory_setup.py"
+HERMES_SETUP_SHA256 = "1c52fed9e95b898d5bc3c5e5dd08467ce13eccb4ba4dc62bcb780e01d317001f"
 
 
 def contract_path() -> Path:

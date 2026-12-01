@@ -18,10 +18,14 @@ Current local time: Thursday 2026-10-29 14:05 (Europe/Berlin). This is the autho
 
 ## Privacy
 
-- **The plugin sends no conversations.** The plugin's only request is
+- **The plugin sends no conversations.** At runtime the plugin's only request is
   `GET <BRAIN_API_URL>/v1/me/briefing`, once per Hermes session, with no query string and
   no body. No message, no reply and nothing Hermes remembers reaches Brain through this
   plugin. Its tests hold it to that.
+- **Pairing is a separate request, made only by `hermes memory setup brain`.** It sends
+  the one-time code you type and, if you ask for the web chat, the address at which the
+  Brain reaches Hermes' API and Hermes' `API_SERVER_KEY`. It gets the assistant's token
+  back once. Setup is the only place that request is made.
 - What Brain returns depends on the token's switch **"May know me (profile, persona,
   language)"**. Off, the briefing carries no profile, no persona notes and no name — only
   the default persona, the area hint and your time zone.
@@ -40,8 +44,8 @@ Current local time: Thursday 2026-10-29 14:05 (Europe/Berlin). This is the autho
   launching profile's, not the one a turn belongs to. Until the plugin reads its
   settings per profile, run it where the gateway serves a single profile. Standard library only: the plugin
   installs no dependency into Hermes' environment.
-- A Brain instance and a Brain API token — the same token Hermes already uses for Brain's
-  MCP server.
+- A Brain instance, and either a pairing code from an assistant's page (below) or a Brain
+  API token you enter by hand.
 
 ## Install
 
@@ -67,7 +71,46 @@ hermes plugins install c15n/hermes-brain-memory/brain --ref <40-character commit
 - Hermes scans the folder before it moves it into place. `brain/` holds two files,
   `__init__.py` and `plugin.yaml`.
 
-## Configure
+## Pair with a code
+
+The way to connect: no token or key is copied.
+
+1. In the Brain, open the assistant's page and choose **Connect Hermes**:
+   - for a personal assistant, its own page;
+   - for a group assistant, its admin page.
+
+   Choose what it reaches and confirm with your password. The page shows a code, valid
+   for 15 minutes and once.
+2. Where Hermes runs, call the setup for this provider directly. The picker that plain
+   `hermes memory setup` opens needs a terminal; in Docker, use `-it`:
+
+   ```sh
+   hermes memory setup brain
+   docker exec -it <container> hermes memory setup brain
+   ```
+
+   Enter the Brain's address (it starts with `https://`) and the code. For the web chat, also enter
+   the address at which the Brain reaches this Hermes' API; leave it blank otherwise.
+   Telegram and other channels do not need it.
+3. Restart Hermes.
+
+The setup writes nothing until the Brain has accepted the code. Then it saves:
+
+- `BRAIN_API_URL` and `BRAIN_API_TOKEN` in `.env`;
+- `memory.provider: brain` and `mcp_servers.brain`, with the token as
+  `${BRAIN_API_TOKEN}`, in `config.yaml`.
+
+It keeps a copy of the previous `config.yaml` beside it and names it at the end. It asks
+before replacing an `mcp_servers.brain` it did not write. With an API address it reuses
+Hermes' `API_SERVER_KEY` and never overwrites it, and it lets the API server listen
+beyond this machine (`API_SERVER_HOST=0.0.0.0`); keep that port reachable for the Brain
+only.
+
+Pairing again (**Pair again** on the page, a new code) revokes the token of the previous
+pairing; tokens made by hand stay. The token lasts 90 days. From 14 days before its
+expiry, the page and Home say so; pair again before then.
+
+## Configure by hand
 
 1. Put the URL and the token into the Hermes profile's `.env`:
 
